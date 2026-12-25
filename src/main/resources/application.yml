@@ -8,6 +8,13 @@ spring:
   threads:
     virtual:
       enabled: true
+  ai:
+    openai:
+      api-key: ${OPENAI_API_KEY:not-configured}
+      chat:
+        options:
+          model: ${OPENAI_MODEL:openai/gpt-6-luna}
+          temperature: 0.1
 
   datasource:
     url: ${DATABASE_URL:jdbc:postgresql://localhost:5432/tomato_live}
@@ -17,15 +24,6 @@ spring:
       maximum-pool-size: 20
       minimum-idle: 5
       connection-timeout: 5000
-
-  jpa:
-    open-in-view: false
-    hibernate:
-      ddl-auto: validate
-    properties:
-      hibernate:
-        jdbc:
-          time_zone: UTC
 
   flyway:
     enabled: true
