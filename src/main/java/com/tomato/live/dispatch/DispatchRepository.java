@@ -19,10 +19,23 @@ public class DispatchRepository {
 
     public record OrderDispatchContext(
             UUID orderId,
+            UUID restaurantId,
             OrderStatus status,
             UUID riderId,
             double restaurantLat,
-            double restaurantLng
+            double restaurantLng,
+            double deliveryLat,
+            double deliveryLng
+    ) {}
+
+    public record ActiveOrderLeg(
+            UUID riderId,
+            UUID orderId,
+            UUID restaurantId,
+            double restaurantLat,
+            double restaurantLng,
+            double deliveryLat,
+            double deliveryLng
     ) {}
 
     public record LockedOrder(UUID id, OrderStatus status, UUID riderId) {}
@@ -45,7 +58,9 @@ public class DispatchRepository {
 
     public Optional<OrderDispatchContext> findOrderDispatchContext(UUID orderId) {
         return jdbcClient.sql("""
-                SELECT o.id, o.status, o.rider_id, r.lat, r.lng
+                SELECT o.id, o.restaurant_id, o.status, o.rider_id,
+                       r.lat AS restaurant_lat, r.lng AS restaurant_lng,
+                       o.delivery_lat, o.delivery_lng
                 FROM orders o
                 JOIN restaurants r ON r.id = o.restaurant_id
                 WHERE o.id = :orderId
@@ -53,10 +68,13 @@ public class DispatchRepository {
                 .param("orderId", orderId)
                 .query((rs, rowNum) -> new OrderDispatchContext(
                         rs.getObject("id", UUID.class),
+                        rs.getObject("restaurant_id", UUID.class),
                         OrderStatus.valueOf(rs.getString("status")),
                         rs.getObject("rider_id", UUID.class),
-                        rs.getDouble("lat"),
-                        rs.getDouble("lng")
+                        rs.getDouble("restaurant_lat"),
+                        rs.getDouble("restaurant_lng"),
+                        rs.getDouble("delivery_lat"),
+                        rs.getDouble("delivery_lng")
                 ))
                 .optional();
     }
@@ -343,5 +361,64 @@ public class DispatchRepository {
                 .param("limit", limit)
                 .query(UUID.class)
                 .list();
+    }
+
+    public List<ActiveOrderLeg> findActiveOrderLegsForRiders(List<UUID> riderIds) {
+        if (riderIds == null || riderIds.isEmpty()) {
+            return List.of();
+        }
+        return jdbcClient.sql("""
+                SELECT o.rider_id, o.id AS order_id, o.restaurant_id,
+                       r.lat AS restaurant_lat, r.lng AS restaurant_lng,
+                       o.delivery_lat, o.delivery_lng
+                FROM orders o
+                JOIN restaurants r ON r.id = o.restaurant_id
+                WHERE o.rider_id IN (:riderIds)
+                  AND o.status IN ('READY', 'PICKED_UP')
+                """)
+                .param("riderIds", riderIds)
+                .query((rs, rowNum) -> new ActiveOrderLeg(
+                        rs.getObject("rider_id", UUID.class),
+                        rs.getObject("order_id", UUID.class),
+                        rs.getObject("restaurant_id", UUID.class),
+                        rs.getDouble("restaurant_lat"),
+                        rs.getDouble("restaurant_lng"),
+                        rs.getDouble("delivery_lat"),
+                        rs.getDouble("delivery_lng")
+                ))
+                .list();
+    }
+
+    public int countUnassignedReadyOrders() {
+        Integer count = jdbcClient.sql("""
+                SELECT COUNT(*)
+                FROM orders
+                WHERE status = 'READY' AND rider_id IS NULL
+                """)
+                .query(Integer.class)
+                .single();
+        return count != null ? count : 0;
+    }
+
+    public int countOnlineRidersWithCapacity() {
+        Integer count = jdbcClient.sql("""
+                SELECT COUNT(*)
+                FROM riders
+                WHERE status = 'ONLINE' AND active_order_count < capacity
+                """)
+                .query(Integer.class)
+                .single();
+        return count != null ? count : 0;
+    }
+
+    public int countBatchedRiders() {
+        Integer count = jdbcClient.sql("""
+                SELECT COUNT(*)
+                FROM riders
+                WHERE active_order_count >= 2
+                """)
+                .query(Integer.class)
+                .single();
+        return count != null ? count : 0;
     }
 }

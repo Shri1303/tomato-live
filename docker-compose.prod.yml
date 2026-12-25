@@ -1,0 +1,47 @@
+services:
+  app:
+    build: .
+    container_name: tomato-live-app
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: 8080
+      DATABASE_URL: jdbc:postgresql://postgres:5432/tomato_live
+      DATABASE_USERNAME: tomato
+      DATABASE_PASSWORD: tomato_prod_password
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      JWT_SECRET: ${JWT_SECRET:-replace-with-a-strong-32-byte-secret-key-in-prod}
+      EVAL_HOOKS_ENABLED: "true"
+      PAYMENT_WEBHOOK_SECRET: whsec_aiopen_r2_test
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-not-configured}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: tomato_live
+      POSTGRES_USER: tomato
+      POSTGRES_PASSWORD: tomato_prod_password
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tomato -d tomato_live"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10

@@ -1,12 +1,12 @@
 package com.tomato.live.dispatch;
 
 import com.tomato.live.auth.CurrentActor;
-import com.tomato.live.common.config.TomatoProperties;
 import com.tomato.live.common.error.ApiException;
 import com.tomato.live.dispatch.DispatchDtos.AcceptOfferResponse;
 import com.tomato.live.dispatch.DispatchDtos.RiderOffersResponse;
 import com.tomato.live.dispatch.DispatchOfferTxService.OfferOutcome;
 import com.tomato.live.dispatch.DispatchRepository.OrderDispatchContext;
+import com.tomato.live.dispatch.DispatchScoringService.SurgeMetrics;
 import com.tomato.live.location.LocationDtos.NearbyRider;
 import com.tomato.live.location.RiderLocationService;
 import com.tomato.live.order.OrderStatus;
@@ -29,20 +29,20 @@ public class DispatchService {
     private final DispatchOfferTxService offerTxService;
     private final RiderLocationService locationService;
     private final DispatchQueueService queueService;
-    private final double searchRadiusKm;
+    private final DispatchScoringService scoringService;
 
     public DispatchService(
             DispatchRepository dispatchRepository,
             DispatchOfferTxService offerTxService,
             RiderLocationService locationService,
             DispatchQueueService queueService,
-            TomatoProperties properties
+            DispatchScoringService scoringService
     ) {
         this.dispatchRepository = dispatchRepository;
         this.offerTxService = offerTxService;
         this.locationService = locationService;
         this.queueService = queueService;
-        this.searchRadiusKm = properties.dispatch().searchRadiusKm();
+        this.scoringService = scoringService;
     }
 
     public void processDispatch(UUID orderId) {
@@ -61,10 +61,12 @@ public class DispatchService {
         }
 
         // Redis GEO + heartbeat filter happens outside the DB transaction
+        SurgeMetrics surge = scoringService.evaluateSurge();
+
         List<NearbyRider> nearbyOnline = locationService.findNearbyOnlineRiders(
                 ctx.restaurantLat(),
                 ctx.restaurantLng(),
-                searchRadiusKm,
+                surge.effectiveSearchRadiusKm(),
                 MAX_GEO_CANDIDATES
         );
 
@@ -73,7 +75,8 @@ public class DispatchService {
             return;
         }
 
-        OfferOutcome outcome = offerTxService.tryCreateOffer(orderId, nearbyOnline);
+        List<NearbyRider> rankedCandidates = scoringService.rankCandidates(ctx, nearbyOnline, surge);
+        OfferOutcome outcome = offerTxService.tryCreateOffer(orderId, rankedCandidates);
         switch (outcome) {
             case OFFERED, ALREADY_HANDLED -> { /* done */ }
             case CONTENDED -> queueService.scheduleRetry(orderId, CONTENDED_RETRY_DELAY);

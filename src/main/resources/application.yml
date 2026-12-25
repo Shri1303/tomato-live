@@ -67,3 +67,20 @@ tomato:
     sweeper-interval-ms: 2000
   rider:
     offline-threshold-seconds: ${RIDER_OFFLINE_THRESHOLD_SECONDS:60}
+  rate-limit:
+    enabled: ${RATE_LIMIT_ENABLED:true}
+    window-seconds: ${RATE_LIMIT_WINDOW_SECONDS:60}
+    default-limit: ${RATE_LIMIT_DEFAULT_LIMIT:300}
+    orders-limit: ${RATE_LIMIT_ORDERS_LIMIT:120}
+    location-limit: ${RATE_LIMIT_LOCATION_LIMIT:60}
+    support-limit: ${RATE_LIMIT_SUPPORT_LIMIT:20}
+  batching:
+    enabled: ${BATCHING_ENABLED:true}
+    max-pickup-detour-meters: 400.0
+    max-dropoff-separation-meters: 1500.0
+    normal-batch-bonus-meters: 600.0
+    surge-batch-bonus-meters: 1000.0
+    route-mismatch-penalty-meters: 1500.0
+    surge-demand-ratio-threshold: 1.2
+    high-surge-demand-ratio-threshold: 2.0
+    surge-radius-multiplier: 1.5
