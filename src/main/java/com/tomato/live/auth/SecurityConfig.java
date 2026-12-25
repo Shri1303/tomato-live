@@ -3,6 +3,7 @@ package com.tomato.live.auth;
 import com.nimbusds.jose.jwk.source.ImmutableSecret;
 import com.tomato.live.common.config.TomatoProperties;
 import com.tomato.live.common.error.ProblemDetailFactory;
+import jakarta.servlet.DispatcherType;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -44,6 +45,7 @@ public class SecurityConfig {
                 .csrf(AbstractHttpConfigurer::disable)
                 .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
+                        .dispatcherTypeMatchers(DispatcherType.ASYNC).permitAll()
                         .requestMatchers(
                                 "/docs", "/docs/**",
                                 "/swagger-ui.html", "/swagger-ui/**",
