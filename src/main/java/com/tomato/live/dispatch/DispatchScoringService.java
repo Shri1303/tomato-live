@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.tomato.live.common.config.TomatoProperties;
 import com.tomato.live.dispatch.DispatchRepository.ActiveOrderLeg;
 import com.tomato.live.dispatch.DispatchRepository.OrderDispatchContext;
+import com.tomato.live.dispatch.DispatchRepository.SurgeCounts;
 import com.tomato.live.location.LocationDtos.NearbyRider;
 import com.tomato.live.tracking.EtaCalculator;
 import org.springframework.stereotype.Service;
@@ -29,10 +30,15 @@ public class DispatchScoringService {
 
     private record ScoredCandidate(NearbyRider rider, double effectiveScoreMeters) {}
 
+    private record CachedSurge(SurgeMetrics metrics, long computedAtNanos) {}
+
+    private static final long SURGE_CACHE_TTL_NANOS = 2_000_000_000L;
+
     private final DispatchRepository dispatchRepository;
     private final EtaCalculator etaCalculator;
     private final BatchingProperties batchingProps;
     private final double baseSearchRadiusKm;
+    private volatile CachedSurge cachedSurge;
 
     public DispatchScoringService(
             DispatchRepository dispatchRepository,
@@ -46,10 +52,22 @@ public class DispatchScoringService {
         this.baseSearchRadiusKm = tomatoProperties.dispatch().searchRadiusKm();
     }
 
+    public SurgeMetrics evaluateSurgeCached() {
+        CachedSurge snap = this.cachedSurge;
+        long now = System.nanoTime();
+        if (snap != null && (now - snap.computedAtNanos()) < SURGE_CACHE_TTL_NANOS) {
+            return snap.metrics();
+        }
+        SurgeMetrics fresh = evaluateSurge();
+        this.cachedSurge = new CachedSurge(fresh, now);
+        return fresh;
+    }
+
     public SurgeMetrics evaluateSurge() {
-        int unassigned = dispatchRepository.countUnassignedReadyOrders();
-        int available = dispatchRepository.countOnlineRidersWithCapacity();
-        int batched = dispatchRepository.countBatchedRiders();
+        SurgeCounts counts = dispatchRepository.fetchSurgeCounts();
+        int unassigned = counts.unassignedReady();
+        int available = counts.availableRiders();
+        int batched = counts.batchedRiders();
 
         double ratio = available == 0
                 ? (unassigned > 0 ? unassigned : 0.0)

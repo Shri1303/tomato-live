@@ -18,6 +18,8 @@ public class OrderRepository {
 
     public record RestaurantLocation(UUID id, double lat, double lng) {}
 
+    public record OrderWithRestaurant(OrderRecord order, double restaurantLat, double restaurantLng) {}
+
     public record OrderRecord(
             UUID id,
             UUID customerId,
@@ -47,6 +49,13 @@ public class OrderRepository {
             picked_up_at, delivered_at, cancelled_at
             """;
 
+    private static final String PREFIXED_ORDER_COLUMNS = """
+            o.id, o.customer_id, o.restaurant_id, o.rider_id, o.status, o.payment_status,
+            o.total, o.items::text AS items_json, o.delivery_lat, o.delivery_lng, o.delivery_address,
+            o.idempotency_key, o.placed_at, o.paid_at, o.accepted_at, o.ready_at,
+            o.picked_up_at, o.delivered_at, o.cancelled_at
+            """;
+
     private static final RowMapper<OrderRecord> ORDER_ROW_MAPPER = OrderRepository::mapOrderRow;
 
     private final JdbcClient jdbcClient;
@@ -65,7 +74,7 @@ public class OrderRepository {
                 .optional();
     }
 
-    public Optional<UUID> insertOrderIdempotent(
+    public Optional<OrderRecord> insertOrderIdempotent(
             UUID customerId,
             UUID restaurantId,
             BigDecimal total,
@@ -85,8 +94,7 @@ public class OrderRepository {
                     :total, CAST(:items AS jsonb), :deliveryLat, :deliveryLng, :deliveryAddress, :idempotencyKey
                 )
                 ON CONFLICT (customer_id, idempotency_key) DO NOTHING
-                RETURNING id
-                """)
+                RETURNING """ + " " + ORDER_COLUMNS)
                 .param("customerId", customerId)
                 .param("restaurantId", restaurantId)
                 .param("total", total)
@@ -95,7 +103,7 @@ public class OrderRepository {
                 .param("deliveryLng", deliveryLng)
                 .param("deliveryAddress", deliveryAddress)
                 .param("idempotencyKey", idempotencyKey)
-                .query(UUID.class)
+                .query(ORDER_ROW_MAPPER)
                 .optional();
     }
 
@@ -118,13 +126,29 @@ public class OrderRepository {
     }
 
     public Optional<OrderRecord> findByIdForUpdate(UUID orderId) {
-        return jdbcClient.sql("SELECT " + ORDER_COLUMNS + " FROM orders WHERE id = :id FOR UPDATE")
+        return jdbcClient.sql("SELECT " + ORDER_COLUMNS + " FROM orders WHERE id = :id FOR NO KEY UPDATE")
                 .param("id", orderId)
                 .query(ORDER_ROW_MAPPER)
                 .optional();
     }
 
-    public void updateStatus(UUID orderId, OrderStatus target, String cancelReason, Instant now) {
+    public Optional<OrderWithRestaurant> findByIdWithRestaurantForUpdate(UUID orderId) {
+        return jdbcClient.sql("SELECT " + PREFIXED_ORDER_COLUMNS + """
+                , r.lat AS restaurant_lat, r.lng AS restaurant_lng
+                FROM orders o
+                JOIN restaurants r ON r.id = o.restaurant_id
+                WHERE o.id = :id
+                FOR NO KEY UPDATE OF o
+                """)
+                .param("id", orderId)
+                .query((rs, rowNum) -> new OrderWithRestaurant(
+                        mapOrderRow(rs, rowNum),
+                        rs.getDouble("restaurant_lat"),
+                        rs.getDouble("restaurant_lng")))
+                .optional();
+    }
+
+    public OrderRecord updateStatus(UUID orderId, OrderStatus target, String cancelReason, Instant now) {
         String timestampColumn = switch (target) {
             case ACCEPTED -> ", accepted_at = :now";
             case READY -> ", ready_at = :now";
@@ -142,7 +166,7 @@ public class OrderRepository {
                 """ + timestampColumn + """
                 
                 WHERE id = :id
-                """)
+                RETURNING """ + " " + ORDER_COLUMNS)
                 .param("status", target.name())
                 .param("now", OffsetDateTime.ofInstant(now, java.time.ZoneOffset.UTC))
                 .param("id", orderId);
@@ -150,7 +174,7 @@ public class OrderRepository {
         if (target == OrderStatus.CANCELLED) {
             spec = spec.param("reason", cancelReason);
         }
-        spec.update();
+        return spec.query(ORDER_ROW_MAPPER).single();
     }
 
     public void markPaymentSucceeded(UUID orderId, Instant paidAt) {
@@ -181,17 +205,11 @@ public class OrderRepository {
     }
 
     public void decrementRiderActiveOrders(UUID riderId) {
-        // Lock rider row after orders row (consistent orders -> riders lock order)
-        jdbcClient.sql("SELECT id FROM riders WHERE id = :riderId FOR UPDATE")
-                .param("riderId", riderId)
-                .query(UUID.class)
-                .optional();
-
         jdbcClient.sql("""
                 UPDATE riders
-                SET active_order_count = GREATEST(active_order_count - 1, 0),
+                SET active_order_count = active_order_count - 1,
                     updated_at = NOW()
-                WHERE id = :riderId
+                WHERE id = :riderId AND active_order_count > 0
                 """)
                 .param("riderId", riderId)
                 .update();
@@ -219,15 +237,17 @@ public class OrderRepository {
     }
 
     public boolean riderHasOfferForOrder(UUID riderId, UUID orderId) {
-        Integer count = jdbcClient.sql("""
-                SELECT COUNT(1) FROM dispatch_offers
-                WHERE rider_id = :riderId AND order_id = :orderId
+        Boolean exists = jdbcClient.sql("""
+                SELECT EXISTS(
+                    SELECT 1 FROM dispatch_offers
+                    WHERE rider_id = :riderId AND order_id = :orderId
+                )
                 """)
                 .param("riderId", riderId)
                 .param("orderId", orderId)
-                .query(Integer.class)
+                .query(Boolean.class)
                 .single();
-        return count != null && count > 0;
+        return Boolean.TRUE.equals(exists);
     }
 
     private static OrderRecord mapOrderRow(ResultSet rs, int rowNum) throws SQLException {

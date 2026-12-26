@@ -1,7 +1,6 @@
 package com.tomato.live;
 
 import org.junit.jupiter.api.Test;
-import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
@@ -22,11 +21,8 @@ class ContextLoadsIT {
     @Autowired
     private StringRedisTemplate redisTemplate;
 
-    @Autowired
-    private RedissonClient redissonClient;
-
     @Test
-    void contextLoadsWithFlywaySchemaAndRedisClients() {
+    void contextLoadsWithFlywaySchemaAndRedisClient() {
         List<String> tables = jdbcTemplate.queryForList(
                 """
                 SELECT table_name
@@ -43,13 +39,11 @@ class ContextLoadsIT {
                 "orders",
                 "dispatch_offers",
                 "payment_events",
-                "order_status_events"
+                "order_status_events",
+                "support_delay_classifications"
         );
 
         redisTemplate.opsForValue().set("tomato:smoke", "ok");
         assertThat(redisTemplate.opsForValue().get("tomato:smoke")).isEqualTo("ok");
-
-        redissonClient.getBucket("tomato:redisson:smoke").set("ok");
-        assertThat(redissonClient.getBucket("tomato:redisson:smoke").get()).isEqualTo("ok");
     }
 }

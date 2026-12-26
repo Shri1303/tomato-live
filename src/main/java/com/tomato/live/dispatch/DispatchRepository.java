@@ -25,8 +25,13 @@ public class DispatchRepository {
             double restaurantLat,
             double restaurantLng,
             double deliveryLat,
-            double deliveryLng
+            double deliveryLng,
+            boolean hasPendingOffer
     ) {}
+
+    public record ExistingOfferSummary(UUID riderId, String status) {}
+
+    public record SurgeCounts(int unassignedReady, int availableRiders, int batchedRiders) {}
 
     public record ActiveOrderLeg(
             UUID riderId,
@@ -60,7 +65,11 @@ public class DispatchRepository {
         return jdbcClient.sql("""
                 SELECT o.id, o.restaurant_id, o.status, o.rider_id,
                        r.lat AS restaurant_lat, r.lng AS restaurant_lng,
-                       o.delivery_lat, o.delivery_lng
+                       o.delivery_lat, o.delivery_lng,
+                       EXISTS (
+                           SELECT 1 FROM dispatch_offers d
+                           WHERE d.order_id = o.id AND d.status = 'PENDING'
+                       ) AS has_pending_offer
                 FROM orders o
                 JOIN restaurants r ON r.id = o.restaurant_id
                 WHERE o.id = :orderId
@@ -74,7 +83,8 @@ public class DispatchRepository {
                         rs.getDouble("restaurant_lat"),
                         rs.getDouble("restaurant_lng"),
                         rs.getDouble("delivery_lat"),
-                        rs.getDouble("delivery_lng")
+                        rs.getDouble("delivery_lng"),
+                        rs.getBoolean("has_pending_offer")
                 ))
                 .optional();
     }
@@ -84,7 +94,7 @@ public class DispatchRepository {
                 SELECT id, status, rider_id
                 FROM orders
                 WHERE id = :orderId
-                FOR UPDATE
+                FOR NO KEY UPDATE
                 """)
                 .param("orderId", orderId)
                 .query((rs, rowNum) -> new LockedOrder(
@@ -100,7 +110,7 @@ public class DispatchRepository {
                 SELECT id, capacity, active_order_count
                 FROM riders
                 WHERE id = :riderId
-                FOR UPDATE SKIP LOCKED
+                FOR NO KEY UPDATE SKIP LOCKED
                 """)
                 .param("riderId", riderId)
                 .query((rs, rowNum) -> new LockedRider(
@@ -116,7 +126,7 @@ public class DispatchRepository {
                 SELECT id, capacity, active_order_count
                 FROM riders
                 WHERE id = :riderId
-                FOR UPDATE
+                FOR NO KEY UPDATE
                 """)
                 .param("riderId", riderId)
                 .query((rs, rowNum) -> new LockedRider(
@@ -127,28 +137,17 @@ public class DispatchRepository {
                 .optional();
     }
 
-    public boolean hasPendingOffer(UUID orderId) {
-        Integer count = jdbcClient.sql("""
-                SELECT COUNT(1)
-                FROM dispatch_offers
-                WHERE order_id = :orderId AND status = 'PENDING'
-                """)
-                .param("orderId", orderId)
-                .query(Integer.class)
-                .single();
-        return count != null && count > 0;
-    }
-
-    public Set<UUID> findAlreadyOfferedRiderIds(UUID orderId) {
-        List<UUID> ids = jdbcClient.sql("""
-                SELECT rider_id
+    public List<ExistingOfferSummary> findOfferSummariesForOrder(UUID orderId) {
+        return jdbcClient.sql("""
+                SELECT rider_id, status
                 FROM dispatch_offers
                 WHERE order_id = :orderId
                 """)
                 .param("orderId", orderId)
-                .query(UUID.class)
+                .query((rs, rowNum) -> new ExistingOfferSummary(
+                        rs.getObject("rider_id", UUID.class),
+                        rs.getString("status")))
                 .list();
-        return new HashSet<>(ids);
     }
 
     public Set<UUID> findEligibleRiderIds(List<UUID> candidateIds) {
@@ -180,18 +179,6 @@ public class DispatchRepository {
                 WHERE rider_id = :riderId AND status = 'PENDING' AND expires_at > NOW()
                 """)
                 .param("riderId", riderId)
-                .query(Integer.class)
-                .single();
-        return count != null ? count : 0;
-    }
-
-    public int countOffersForOrder(UUID orderId) {
-        Integer count = jdbcClient.sql("""
-                SELECT COUNT(*)
-                FROM dispatch_offers
-                WHERE order_id = :orderId
-                """)
-                .param("orderId", orderId)
                 .query(Integer.class)
                 .single();
         return count != null ? count : 0;
@@ -259,7 +246,7 @@ public class DispatchRepository {
                 SELECT id, order_id, rider_id, status, expires_at
                 FROM dispatch_offers
                 WHERE id = :offerId
-                FOR UPDATE
+                FOR NO KEY UPDATE
                 """)
                 .param("offerId", offerId)
                 .query((rs, rowNum) -> new OfferRecord(
@@ -272,45 +259,41 @@ public class DispatchRepository {
                 .optional();
     }
 
-    public int markOfferAccepted(UUID offerId, Instant now) {
-        return jdbcClient.sql("""
-                UPDATE dispatch_offers
-                SET status = 'ACCEPTED',
-                    responded_at = :now
-                WHERE id = :offerId AND status = 'PENDING'
+    public boolean commitOfferAcceptance(UUID offerId, UUID orderId, UUID riderId, Instant now) {
+        OffsetDateTime ts = OffsetDateTime.ofInstant(now, ZoneOffset.UTC);
+        Integer committed = jdbcClient.sql("""
+                WITH accepted_offer AS (
+                    UPDATE dispatch_offers
+                    SET status = 'ACCEPTED', responded_at = :now
+                    WHERE id = :offerId AND status = 'PENDING'
+                    RETURNING id
+                ),
+                assigned_order AS (
+                    UPDATE orders
+                    SET rider_id = :riderId, updated_at = :now, version = version + 1
+                    WHERE id = :orderId
+                      AND status = 'READY'
+                      AND rider_id IS NULL
+                      AND EXISTS (SELECT 1 FROM accepted_offer)
+                    RETURNING id
+                ),
+                bumped_rider AS (
+                    UPDATE riders
+                    SET active_order_count = active_order_count + 1, updated_at = :now
+                    WHERE id = :riderId
+                      AND active_order_count < capacity
+                      AND EXISTS (SELECT 1 FROM assigned_order)
+                    RETURNING id
+                )
+                SELECT COUNT(*) FROM bumped_rider
                 """)
-                .param("now", OffsetDateTime.ofInstant(now, ZoneOffset.UTC))
+                .param("now", ts)
                 .param("offerId", offerId)
-                .update();
-    }
-
-    public int assignRiderToOrder(UUID orderId, UUID riderId, Instant now) {
-        return jdbcClient.sql("""
-                UPDATE orders
-                SET rider_id = :riderId,
-                    updated_at = :now,
-                    version = version + 1
-                WHERE id = :orderId
-                  AND status = 'READY'
-                  AND rider_id IS NULL
-                """)
-                .param("riderId", riderId)
-                .param("now", OffsetDateTime.ofInstant(now, ZoneOffset.UTC))
                 .param("orderId", orderId)
-                .update();
-    }
-
-    public int incrementRiderActiveOrders(UUID riderId, Instant now) {
-        return jdbcClient.sql("""
-                UPDATE riders
-                SET active_order_count = active_order_count + 1,
-                    updated_at = :now
-                WHERE id = :riderId
-                  AND active_order_count < capacity
-                """)
-                .param("now", OffsetDateTime.ofInstant(now, ZoneOffset.UTC))
                 .param("riderId", riderId)
-                .update();
+                .query(Integer.class)
+                .single();
+        return committed != null && committed == 1;
     }
 
     public List<UUID> expireDueOffers(int batchSize) {
@@ -324,7 +307,7 @@ public class DispatchRepository {
                     WHERE status = 'PENDING' AND expires_at <= NOW()
                     ORDER BY expires_at ASC
                     LIMIT :batchSize
-                    FOR UPDATE SKIP LOCKED
+                    FOR NO KEY UPDATE SKIP LOCKED
                 )
                 RETURNING order_id
                 """)
@@ -389,36 +372,18 @@ public class DispatchRepository {
                 .list();
     }
 
-    public int countUnassignedReadyOrders() {
-        Integer count = jdbcClient.sql("""
-                SELECT COUNT(*)
-                FROM orders
-                WHERE status = 'READY' AND rider_id IS NULL
-                """)
-                .query(Integer.class)
-                .single();
-        return count != null ? count : 0;
-    }
-
-    public int countOnlineRidersWithCapacity() {
-        Integer count = jdbcClient.sql("""
-                SELECT COUNT(*)
+    public SurgeCounts fetchSurgeCounts() {
+        return jdbcClient.sql("""
+                SELECT
+                    (SELECT COUNT(*) FROM orders WHERE status = 'READY' AND rider_id IS NULL) AS unassigned_ready,
+                    COUNT(*) FILTER (WHERE status = 'ONLINE' AND active_order_count < capacity) AS available_riders,
+                    COUNT(*) FILTER (WHERE active_order_count >= 2) AS batched_riders
                 FROM riders
-                WHERE status = 'ONLINE' AND active_order_count < capacity
                 """)
-                .query(Integer.class)
+                .query((rs, rowNum) -> new SurgeCounts(
+                        rs.getInt("unassigned_ready"),
+                        rs.getInt("available_riders"),
+                        rs.getInt("batched_riders")))
                 .single();
-        return count != null ? count : 0;
-    }
-
-    public int countBatchedRiders() {
-        Integer count = jdbcClient.sql("""
-                SELECT COUNT(*)
-                FROM riders
-                WHERE active_order_count >= 2
-                """)
-                .query(Integer.class)
-                .single();
-        return count != null ? count : 0;
     }
 }

@@ -5,6 +5,7 @@ import com.tomato.live.common.config.TomatoProperties;
 import com.tomato.live.common.error.ApiException;
 import com.tomato.live.dispatch.DispatchDtos.AcceptOfferResponse;
 import com.tomato.live.dispatch.DispatchEvents.OrderAssignedEvent;
+import com.tomato.live.dispatch.DispatchRepository.ExistingOfferSummary;
 import com.tomato.live.dispatch.DispatchRepository.LockedOrder;
 import com.tomato.live.dispatch.DispatchRepository.LockedRider;
 import com.tomato.live.dispatch.DispatchRepository.OfferRecord;
@@ -19,6 +20,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 @Service
 public class DispatchOfferTxService {
@@ -56,12 +58,16 @@ public class DispatchOfferTxService {
         if (order.status() != OrderStatus.READY || order.riderId() != null) {
             return OfferOutcome.ALREADY_HANDLED;
         }
-        if (dispatchRepository.hasPendingOffer(orderId)) {
+
+        // 2. Single read of dispatch_offers for this order: pending check, excluded riders, attempt number
+        List<ExistingOfferSummary> summaries = dispatchRepository.findOfferSummariesForOrder(orderId);
+        if (summaries.stream().anyMatch(s -> "PENDING".equals(s.status()))) {
             return OfferOutcome.ALREADY_HANDLED;
         }
 
-        // 2. Exclude riders previously offered this order
-        Set<UUID> alreadyOffered = dispatchRepository.findAlreadyOfferedRiderIds(orderId);
+        Set<UUID> alreadyOffered = summaries.stream()
+                .map(ExistingOfferSummary::riderId)
+                .collect(Collectors.toSet());
         List<NearbyRider> freshCandidates = candidates.stream()
                 .filter(c -> !alreadyOffered.contains(c.riderId()))
                 .toList();
@@ -70,23 +76,12 @@ public class DispatchOfferTxService {
             return OfferOutcome.NO_ELIGIBLE_RIDER;
         }
 
-        // 3. Batch pre-filter by capacity + active pending offers (preserves nearest-first order)
-        List<UUID> candidateIds = freshCandidates.stream().map(NearbyRider::riderId).toList();
-        Set<UUID> eligibleIds = dispatchRepository.findEligibleRiderIds(candidateIds);
-        if (eligibleIds.isEmpty()) {
-            return OfferOutcome.NO_ELIGIBLE_RIDER;
-        }
-
-        int attemptNumber = dispatchRepository.countOffersForOrder(orderId) + 1;
+        int attemptNumber = summaries.size() + 1;
         Instant expiresAt = Instant.now().plusSeconds(offerTtlSeconds);
         boolean sawContention = false;
 
-        // 4. Lock rider SECOND using SKIP LOCKED (deadlock-free)
+        // 3. Lock rider SECOND using SKIP LOCKED (deadlock-free), then check pending count on fresh snapshot
         for (NearbyRider candidate : freshCandidates) {
-            if (!eligibleIds.contains(candidate.riderId())) {
-                continue;
-            }
-
             Optional<LockedRider> lockedRiderOpt = dispatchRepository.tryLockRiderSkipLocked(candidate.riderId());
             if (lockedRiderOpt.isEmpty()) {
                 sawContention = true;
@@ -156,11 +151,7 @@ public class DispatchOfferTxService {
             throw ApiException.conflict("RIDER_AT_CAPACITY", "Rider has reached maximum order capacity");
         }
 
-        int offerUpdated = dispatchRepository.markOfferAccepted(offerId, now);
-        int orderUpdated = dispatchRepository.assignRiderToOrder(order.id(), riderId, now);
-        int riderUpdated = dispatchRepository.incrementRiderActiveOrders(riderId, now);
-
-        if (offerUpdated != 1 || orderUpdated != 1 || riderUpdated != 1) {
+        if (!dispatchRepository.commitOfferAcceptance(offerId, order.id(), riderId, now)) {
             throw ApiException.conflict("DISPATCH_RACE_LOST", "Offer could not be atomically accepted");
         }
 

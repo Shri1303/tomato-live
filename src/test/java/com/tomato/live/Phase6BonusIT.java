@@ -109,6 +109,7 @@ class Phase6BonusIT {
                 customerToken, restaurantId, restaurantToken, restLat + 0.0100, restLng);
         jdbcTemplate.update("UPDATE orders SET rider_id = ?::uuid, status = 'PICKED_UP' WHERE id = ?::uuid",
                 batchRiderId, order1);
+        jdbcTemplate.update("DELETE FROM dispatch_offers WHERE order_id = ?::uuid", order1);
         jdbcTemplate.update("UPDATE riders SET active_order_count = 1 WHERE id = ?::uuid", batchRiderId);
 
         // Place batchRider ~390m away and idleRider ~550m away from restaurant

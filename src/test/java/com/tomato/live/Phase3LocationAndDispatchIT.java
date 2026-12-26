@@ -6,6 +6,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Import;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.TestPropertySource;
@@ -61,6 +62,9 @@ class Phase3LocationAndDispatchIT {
 
     @Autowired
     private RiderLocationService locationService;
+
+    @Autowired
+    private StringRedisTemplate redisTemplate;
 
     @Test
     void silentRiderGoesOfflineAfterHeartbeatThreshold() throws Exception {
@@ -149,6 +153,10 @@ class Phase3LocationAndDispatchIT {
         String restaurantId = actors.get("restaurants").get(0).get("id").asText();
         String restaurantToken = actors.get("restaurants").get(0).get("token").asText();
         String customerToken = actors.get("customers").get(0).get("token").asText();
+
+        // Take pre-seeded rider offline in Redis GEO so worker doesn't auto-create offers before manual seeding
+        redisTemplate.delete("tomato:rider:heartbeat:" + riderId);
+        redisTemplate.opsForGeo().remove(RiderLocationService.GEO_KEY, riderId);
 
         // Create two READY orders (rider offline so worker doesn't auto-offer yet)
         String order1 = createPaidAcceptedReadyOrder(customerToken, restaurantId, restaurantToken, baseLat, baseLng);

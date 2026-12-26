@@ -1,8 +1,5 @@
 package com.tomato.live.dispatch;
 
-import org.redisson.api.RBlockingQueue;
-import org.redisson.api.RedissonClient;
-import org.redisson.client.codec.StringCodec;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
@@ -17,18 +14,16 @@ public class DispatchQueueService {
     public static final String DISPATCH_QUEUE_KEY = "tomato:dispatch:queue";
     public static final String RETRY_ZSET_KEY = "tomato:dispatch:retry";
 
-    private final RBlockingQueue<String> dispatchQueue;
     private final StringRedisTemplate redisTemplate;
 
-    public DispatchQueueService(RedissonClient redissonClient, StringRedisTemplate redisTemplate) {
-        this.dispatchQueue = redissonClient.getBlockingQueue(DISPATCH_QUEUE_KEY, StringCodec.INSTANCE);
+    public DispatchQueueService(StringRedisTemplate redisTemplate) {
         this.redisTemplate = redisTemplate;
     }
 
     public void enqueueImmediate(UUID orderId) {
         String id = orderId.toString();
         redisTemplate.opsForZSet().remove(RETRY_ZSET_KEY, id);
-        dispatchQueue.offer(id);
+        redisTemplate.opsForList().leftPush(DISPATCH_QUEUE_KEY, id);
     }
 
     public void scheduleRetry(UUID orderId, Duration delay) {
@@ -54,15 +49,17 @@ public class DispatchQueueService {
             // Atomic ZREM ensures only one instance promotes a given retry entry
             Long removed = redisTemplate.opsForZSet().remove(RETRY_ZSET_KEY, orderId);
             if (removed != null && removed > 0) {
-                dispatchQueue.offer(orderId);
+                redisTemplate.opsForList().leftPush(DISPATCH_QUEUE_KEY, orderId);
                 promoted++;
             }
         }
         return promoted;
     }
 
-    public UUID pollNext(long timeout, TimeUnit unit) throws InterruptedException {
-        String value = dispatchQueue.poll(timeout, unit);
+    public UUID pollNext(long timeout, TimeUnit unit) {
+        // Clamp to >= 1s so Redis BRPOP never receives 0 (block forever)
+        Duration effectiveTimeout = Duration.ofSeconds(Math.max(1L, unit.toSeconds(timeout)));
+        String value = redisTemplate.opsForList().rightPop(DISPATCH_QUEUE_KEY, effectiveTimeout);
         return value != null ? UUID.fromString(value) : null;
     }
 }

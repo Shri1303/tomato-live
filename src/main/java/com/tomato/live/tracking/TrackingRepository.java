@@ -14,6 +14,8 @@ import java.util.UUID;
 @Repository
 public class TrackingRepository {
 
+    public record ActiveRiderOrder(UUID riderId, UUID orderId) {}
+
     public record OrderTrackingContext(
             UUID orderId,
             UUID customerId,
@@ -60,6 +62,20 @@ public class TrackingRepository {
                 """)
                 .param("riderId", riderId)
                 .query(MAPPER)
+                .list();
+    }
+
+    public List<ActiveRiderOrder> findAllActiveRiderOrders() {
+        return jdbcClient.sql("""
+                SELECT rider_id, id AS order_id
+                FROM orders
+                WHERE rider_id IS NOT NULL
+                  AND status IN ('READY', 'PICKED_UP')
+                """)
+                .query((rs, rowNum) -> new ActiveRiderOrder(
+                        rs.getObject("rider_id", UUID.class),
+                        rs.getObject("order_id", UUID.class)
+                ))
                 .list();
     }
 

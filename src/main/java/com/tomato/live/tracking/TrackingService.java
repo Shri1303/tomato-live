@@ -7,11 +7,16 @@ import com.tomato.live.location.RiderLocationService;
 import com.tomato.live.tracking.TrackingDtos.EtaEstimate;
 import com.tomato.live.tracking.TrackingDtos.RiderLocationPoint;
 import com.tomato.live.tracking.TrackingDtos.TrackingEvent;
+import com.tomato.live.tracking.TrackingRepository.ActiveRiderOrder;
 import com.tomato.live.tracking.TrackingRepository.OrderTrackingContext;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import tools.jackson.databind.ObjectMapper;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
@@ -19,11 +24,15 @@ import java.util.UUID;
 @Service
 public class TrackingService {
 
+    private static final String RIDER_ACTIVE_ORDERS_KEY_PREFIX = "tomato:rider:active-orders:";
+    private static final Duration ACTIVE_ORDERS_TTL = Duration.ofHours(12);
+
     private final TrackingRepository trackingRepository;
     private final RiderLocationService locationService;
     private final EtaCalculator etaCalculator;
     private final TrackingEmitterRegistry emitterRegistry;
     private final TrackingPubSubPublisher pubSubPublisher;
+    private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
 
     public TrackingService(
@@ -32,6 +41,7 @@ public class TrackingService {
             EtaCalculator etaCalculator,
             TrackingEmitterRegistry emitterRegistry,
             TrackingPubSubPublisher pubSubPublisher,
+            StringRedisTemplate redisTemplate,
             ObjectMapper objectMapper
     ) {
         this.trackingRepository = trackingRepository;
@@ -39,6 +49,7 @@ public class TrackingService {
         this.etaCalculator = etaCalculator;
         this.emitterRegistry = emitterRegistry;
         this.pubSubPublisher = pubSubPublisher;
+        this.redisTemplate = redisTemplate;
         this.objectMapper = objectMapper;
     }
 
@@ -80,9 +91,39 @@ public class TrackingService {
         });
     }
 
+    @EventListener(ApplicationReadyEvent.class)
+    public void hydrateActiveRiderSets() {
+        List<ActiveRiderOrder> active = trackingRepository.findAllActiveRiderOrders();
+        for (ActiveRiderOrder pair : active) {
+            markRiderOrderAssigned(pair.riderId(), pair.orderId());
+        }
+    }
+
+    public void markRiderOrderAssigned(UUID riderId, UUID orderId) {
+        if (riderId == null || orderId == null) {
+            return;
+        }
+        String key = activeOrdersKey(riderId);
+        redisTemplate.opsForSet().add(key, orderId.toString());
+        redisTemplate.expire(key, ACTIVE_ORDERS_TTL);
+    }
+
+    public void markRiderOrderFinished(UUID riderId, UUID orderId) {
+        if (riderId == null || orderId == null) {
+            return;
+        }
+        redisTemplate.opsForSet().remove(activeOrdersKey(riderId), orderId.toString());
+    }
+
     public void publishRiderLocationUpdate(UUID riderId, double lat, double lng, Instant updatedAt) {
+        String key = activeOrdersKey(riderId);
+        Long activeCount = redisTemplate.opsForSet().size(key);
+        if (activeCount == null || activeCount == 0L) {
+            return;
+        }
         List<OrderTrackingContext> activeOrders = trackingRepository.findActiveOrdersForRider(riderId);
         if (activeOrders.isEmpty()) {
+            redisTemplate.delete(key);
             return;
         }
         RiderCoordinates coords = new RiderCoordinates(lat, lng, updatedAt);
@@ -90,6 +131,10 @@ public class TrackingService {
             TrackingEvent event = buildEvent("location_update", ctx, coords, updatedAt);
             pubSubPublisher.publish(event);
         }
+    }
+
+    private static String activeOrdersKey(UUID riderId) {
+        return RIDER_ACTIVE_ORDERS_KEY_PREFIX + riderId;
     }
 
     private TrackingEvent buildEvent(

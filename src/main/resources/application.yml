@@ -8,6 +8,10 @@ spring:
   threads:
     virtual:
       enabled: true
+  task:
+    scheduling:
+      pool:
+        size: 4
   ai:
     openai:
       api-key: ${OPENAI_API_KEY:not-configured}
@@ -70,10 +74,10 @@ tomato:
   rate-limit:
     enabled: ${RATE_LIMIT_ENABLED:true}
     window-seconds: ${RATE_LIMIT_WINDOW_SECONDS:60}
-    default-limit: ${RATE_LIMIT_DEFAULT_LIMIT:300}
-    orders-limit: ${RATE_LIMIT_ORDERS_LIMIT:120}
+    default-limit: ${RATE_LIMIT_DEFAULT_LIMIT:1000}
+    orders-limit: ${RATE_LIMIT_ORDERS_LIMIT:500}
     location-limit: ${RATE_LIMIT_LOCATION_LIMIT:60}
-    support-limit: ${RATE_LIMIT_SUPPORT_LIMIT:20}
+    support-limit: ${RATE_LIMIT_SUPPORT_LIMIT:30}
   batching:
     enabled: ${BATCHING_ENABLED:true}
     max-pickup-detour-meters: 400.0

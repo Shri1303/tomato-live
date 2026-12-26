@@ -8,6 +8,7 @@ import com.tomato.live.location.LocationDtos.NearbyRider;
 import com.tomato.live.location.LocationDtos.RiderCoordinates;
 import com.tomato.live.location.LocationEvents.RiderLocationUpdatedEvent;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.dao.DataAccessException;
 import org.springframework.data.geo.Distance;
 import org.springframework.data.geo.GeoResult;
 import org.springframework.data.geo.GeoResults;
@@ -15,6 +16,8 @@ import org.springframework.data.geo.Metrics;
 import org.springframework.data.geo.Point;
 import org.springframework.data.redis.connection.RedisGeoCommands.GeoLocation;
 import org.springframework.data.redis.connection.RedisGeoCommands.GeoSearchCommandArgs;
+import org.springframework.data.redis.core.RedisOperations;
+import org.springframework.data.redis.core.SessionCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.domain.geo.GeoReference;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -25,6 +28,7 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -32,6 +36,8 @@ import java.util.UUID;
 
 @Service
 public class RiderLocationService {
+
+    public record SeededRider(UUID riderId, double lat, double lng) {}
 
     public static final String GEO_KEY = "tomato:riders:geo";
     private static final String HEARTBEAT_PREFIX = "tomato:rider:heartbeat:";
@@ -89,27 +95,73 @@ public class RiderLocationService {
             }
         }
 
-        // Redis GEO uses (longitude, latitude) order
-        redisTemplate.opsForGeo().add(GEO_KEY, new Point(lng, lat), riderId.toString());
-
-        // Sliding 60-second heartbeat TTL for offline detection
-        redisTemplate.opsForValue().set(
-                heartbeatKey(riderId),
-                "1",
-                Duration.ofSeconds(offlineThresholdSeconds)
-        );
-
-        // Latest coordinates hash for Phase 4 live tracking and ETA lookups
-        String locKey = locKey(riderId);
-        redisTemplate.opsForHash().putAll(locKey, Map.of(
+        // Pipeline GEOADD + heartbeat TTL + latest location hash + expire in a single Redis round-trip
+        String member = riderId.toString();
+        String hbKey = heartbeatKey(riderId);
+        String lKey = locKey(riderId);
+        Duration heartbeatTtl = Duration.ofSeconds(offlineThresholdSeconds);
+        Duration locTtl = Duration.ofSeconds(Math.max(300L, offlineThresholdSeconds * 5));
+        Map<String, String> locFields = Map.of(
                 "lat", Double.toString(lat),
                 "lng", Double.toString(lng),
                 "updated_at", Long.toString(now.toEpochMilli())
-        ));
-        redisTemplate.expire(locKey, Duration.ofSeconds(Math.max(300L, offlineThresholdSeconds * 5)));
+        );
+
+        redisTemplate.executePipelined(new SessionCallback<Object>() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public Object execute(RedisOperations operations) throws DataAccessException {
+                // Redis GEO uses (longitude, latitude) order
+                operations.opsForGeo().add(GEO_KEY, new Point(lng, lat), member);
+                operations.opsForValue().set(hbKey, "1", heartbeatTtl);
+                operations.opsForHash().putAll(lKey, locFields);
+                operations.expire(lKey, locTtl);
+                return null;
+            }
+        });
 
         eventPublisher.publishEvent(new RiderLocationUpdatedEvent(riderId, lat, lng, now));
         return new LocationUpdateResponse(riderId, lat, lng, "ONLINE", now);
+    }
+
+    public void seedOnlineRiders(List<SeededRider> riders, Instant now) {
+        if (riders == null || riders.isEmpty()) {
+            return;
+        }
+
+        // 1. Single batch GEOADD (Point takes longitude, latitude)
+        Map<String, Point> geoPoints = new LinkedHashMap<>(riders.size());
+        for (SeededRider rider : riders) {
+            geoPoints.put(rider.riderId().toString(), new Point(rider.lng(), rider.lat()));
+        }
+        redisTemplate.opsForGeo().add(GEO_KEY, geoPoints);
+
+        // 2. Pipeline heartbeats, latest coordinates, and DB-sync throttle keys
+        Duration heartbeatTtl = Duration.ofSeconds(offlineThresholdSeconds);
+        Duration dbSyncTtl = Duration.ofSeconds(Math.max(1L, Math.min(20L, offlineThresholdSeconds / 2)));
+        Duration locTtl = Duration.ofSeconds(Math.max(300L, offlineThresholdSeconds * 5));
+        String nowMillis = Long.toString(now.toEpochMilli());
+
+        redisTemplate.executePipelined(new SessionCallback<Object>() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public Object execute(RedisOperations operations) throws DataAccessException {
+                for (SeededRider rider : riders) {
+                    UUID id = rider.riderId();
+                    operations.opsForValue().set(heartbeatKey(id), "1", heartbeatTtl);
+                    operations.opsForValue().set(dbSyncKey(id), "1", dbSyncTtl);
+
+                    String locKey = locKey(id);
+                    operations.opsForHash().putAll(locKey, Map.of(
+                            "lat", Double.toString(rider.lat()),
+                            "lng", Double.toString(rider.lng()),
+                            "updated_at", nowMillis
+                    ));
+                    operations.expire(locKey, locTtl);
+                }
+                return null;
+            }
+        });
     }
 
     public List<NearbyRider> findNearbyOnlineRiders(double lat, double lng, double radiusKm, int limit) {

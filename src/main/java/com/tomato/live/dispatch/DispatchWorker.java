@@ -1,9 +1,9 @@
 package com.tomato.live.dispatch;
 
-import org.redisson.RedissonShutdownException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.SmartLifecycle;
+import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Component;
 
 import java.util.UUID;
@@ -38,26 +38,35 @@ public class DispatchWorker implements SmartLifecycle {
             final int workerId = i + 1;
             executor.submit(() -> runLoop(workerId));
         }
-        log.info("Started {} async dispatch workers", WORKER_COUNT);
+        log.info("Started {} async dispatch workers (Lettuce BRPOP)", WORKER_COUNT);
     }
 
     private void runLoop(int workerId) {
         while (running.get() && !Thread.currentThread().isInterrupted()) {
             try {
-                UUID orderId = queueService.pollNext(500, TimeUnit.MILLISECONDS);
+                UUID orderId = queueService.pollNext(1, TimeUnit.SECONDS);
                 if (orderId != null) {
                     dispatchService.processDispatch(orderId);
                 }
-            } catch (InterruptedException ex) {
-                Thread.currentThread().interrupt();
-                break;
-            } catch (RedissonShutdownException ex) {
-                break;
+            } catch (DataAccessException ex) {
+                if (!running.get() || Thread.currentThread().isInterrupted()) {
+                    break;
+                }
+                log.warn("Dispatch worker {} Redis poll error: {}", workerId, ex.getMessage());
+                sleepBriefly();
             } catch (Exception ex) {
                 if (running.get()) {
                     log.error("Dispatch worker {} error while processing order", workerId, ex);
                 }
             }
+        }
+    }
+
+    private void sleepBriefly() {
+        try {
+            Thread.sleep(250);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
         }
     }
 

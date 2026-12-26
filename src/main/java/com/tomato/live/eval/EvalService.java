@@ -7,10 +7,17 @@ import com.tomato.live.eval.EvalDtos.EvalActorsRequest;
 import com.tomato.live.eval.EvalDtos.EvalActorsResponse;
 import com.tomato.live.eval.EvalDtos.RestaurantActor;
 import com.tomato.live.eval.EvalDtos.RiderActor;
+import com.tomato.live.location.RiderLocationService;
+import com.tomato.live.location.RiderLocationService.SeededRider;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -24,21 +31,30 @@ public class EvalService {
 
     private final JdbcClient jdbcClient;
     private final JwtService jwtService;
+    private final RiderLocationService locationService;
 
-    public EvalService(JdbcClient jdbcClient, JwtService jwtService) {
+    public EvalService(
+            JdbcClient jdbcClient,
+            JwtService jwtService,
+            RiderLocationService locationService
+    ) {
         this.jdbcClient = jdbcClient;
         this.jwtService = jwtService;
+        this.locationService = locationService;
     }
 
     @Transactional
     public EvalActorsResponse createActors(EvalActorsRequest req) {
         List<RiderActor> riders = new ArrayList<>(req.riderCount());
+        List<SeededRider> ridersToSeed = new ArrayList<>(req.riderCount());
         List<RestaurantActor> restaurants = new ArrayList<>(req.restaurantCount());
         List<CustomerActor> customers = new ArrayList<>(req.customerCount());
 
         int capacity = req.resolvedCapacity();
         double baseLat = req.baseLat();
         double baseLng = req.baseLng();
+        Instant now = Instant.now();
+        OffsetDateTime nowUtc = OffsetDateTime.ofInstant(now, ZoneOffset.UTC);
 
         for (int i = 0; i < req.riderCount(); i++) {
             UUID id = UUID.randomUUID();
@@ -47,15 +63,17 @@ public class EvalService {
 
             insertUser(id, Role.RIDER, "Eval Rider " + (i + 1));
             jdbcClient.sql("""
-                    INSERT INTO riders (id, capacity, active_order_count, status, last_lat, last_lng)
-                    VALUES (:id, :capacity, 0, 'OFFLINE', :lat, :lng)
+                    INSERT INTO riders (id, capacity, active_order_count, status, last_lat, last_lng, last_seen_at)
+                    VALUES (:id, :capacity, 0, 'ONLINE', :lat, :lng, :now)
                     """)
                     .param("id", id)
                     .param("capacity", capacity)
                     .param("lat", lat)
                     .param("lng", lng)
+                    .param("now", nowUtc)
                     .update();
 
+            ridersToSeed.add(new SeededRider(id, lat, lng));
             riders.add(new RiderActor(id, jwtService.issueToken(id, Role.RIDER), capacity));
         }
 
@@ -85,7 +103,24 @@ public class EvalService {
             customers.add(new CustomerActor(id, jwtService.issueToken(id, Role.CUSTOMER)));
         }
 
+        if (!ridersToSeed.isEmpty()) {
+            seedInRedisAfterCommit(ridersToSeed, now);
+        }
+
         return new EvalActorsResponse(riders, restaurants, customers);
+    }
+
+    private void seedInRedisAfterCommit(List<SeededRider> ridersToSeed, Instant now) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    locationService.seedOnlineRiders(ridersToSeed, now);
+                }
+            });
+        } else {
+            locationService.seedOnlineRiders(ridersToSeed, now);
+        }
     }
 
     private void insertUser(UUID id, Role role, String name) {

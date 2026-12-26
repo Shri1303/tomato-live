@@ -16,6 +16,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 @Service
@@ -53,15 +54,12 @@ public class DispatchService {
         }
 
         OrderDispatchContext ctx = ctxOpt.get();
-        if (ctx.status() != OrderStatus.READY || ctx.riderId() != null) {
-            return;
-        }
-        if (dispatchRepository.hasPendingOffer(orderId)) {
+        if (ctx.status() != OrderStatus.READY || ctx.riderId() != null || ctx.hasPendingOffer()) {
             return;
         }
 
         // Redis GEO + heartbeat filter happens outside the DB transaction
-        SurgeMetrics surge = scoringService.evaluateSurge();
+        SurgeMetrics surge = scoringService.evaluateSurgeCached();
 
         List<NearbyRider> nearbyOnline = locationService.findNearbyOnlineRiders(
                 ctx.restaurantLat(),
@@ -76,7 +74,19 @@ public class DispatchService {
         }
 
         List<NearbyRider> rankedCandidates = scoringService.rankCandidates(ctx, nearbyOnline, surge);
-        OfferOutcome outcome = offerTxService.tryCreateOffer(orderId, rankedCandidates);
+
+        // Lock-free capacity pre-filter outside @Transactional so we don't hold the orders lock while scanning
+        List<UUID> candidateIds = rankedCandidates.stream().map(NearbyRider::riderId).toList();
+        Set<UUID> eligibleIds = dispatchRepository.findEligibleRiderIds(candidateIds);
+        List<NearbyRider> eligibleCandidates = rankedCandidates.stream()
+                .filter(c -> eligibleIds.contains(c.riderId()))
+                .toList();
+        if (eligibleCandidates.isEmpty()) {
+            queueService.scheduleRetry(orderId, NO_RIDER_RETRY_DELAY);
+            return;
+        }
+
+        OfferOutcome outcome = offerTxService.tryCreateOffer(orderId, eligibleCandidates);
         switch (outcome) {
             case OFFERED, ALREADY_HANDLED -> { /* done */ }
             case CONTENDED -> queueService.scheduleRetry(orderId, CONTENDED_RETRY_DELAY);

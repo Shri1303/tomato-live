@@ -30,7 +30,7 @@ public final class OrderDtos {
 
     public record CreateOrderRequest(
             @JsonProperty("restaurant_id") @NotNull UUID restaurantId,
-            @Valid List<OrderItem> items,
+            List<@Valid OrderItem> items,
             @DecimalMin("0.00") BigDecimal total,
             @JsonProperty("delivery_lat") @DecimalMin("-90.0") @DecimalMax("90.0") Double deliveryLat,
             @JsonProperty("delivery_lng") @DecimalMin("-180.0") @DecimalMax("180.0") Double deliveryLng,

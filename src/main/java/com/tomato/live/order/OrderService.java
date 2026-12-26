@@ -11,6 +11,7 @@ import com.tomato.live.order.OrderDtos.UpdateStatusRequest;
 import com.tomato.live.order.OrderEvents.OrderReadyEvent;
 import com.tomato.live.order.OrderEvents.OrderStatusChangedEvent;
 import com.tomato.live.order.OrderRepository.OrderRecord;
+import com.tomato.live.order.OrderRepository.OrderWithRestaurant;
 import com.tomato.live.order.OrderRepository.RestaurantLocation;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
@@ -58,12 +59,6 @@ public class OrderService {
 
         String trimmedKey = idempotencyKey.trim();
 
-        // Fast path for sequential retries
-        Optional<OrderRecord> existing = orderRepository.findByCustomerAndIdempotencyKey(actor.id(), trimmedKey);
-        if (existing.isPresent()) {
-            return new CreateOrderResult(toResponse(existing.get()), false);
-        }
-
         RestaurantLocation restaurant = orderRepository.findRestaurantLocation(request.restaurantId())
                 .orElseThrow(() -> ApiException.notFound("RESTAURANT_NOT_FOUND", "Restaurant not found"));
 
@@ -74,7 +69,7 @@ public class OrderService {
         double deliveryLng = resolveLng(request, restaurant);
         String itemsJson = objectMapper.writeValueAsString(items);
 
-        Optional<UUID> insertedId = orderRepository.insertOrderIdempotent(
+        Optional<OrderRecord> inserted = orderRepository.insertOrderIdempotent(
                 actor.id(),
                 restaurant.id(),
                 total,
@@ -85,15 +80,13 @@ public class OrderService {
                 trimmedKey
         );
 
-        if (insertedId.isPresent()) {
-            UUID orderId = insertedId.get();
-            orderRepository.appendStatusEvent(orderId, null, OrderStatus.PLACED, actor.id(), actor.role(), null);
-            OrderRecord created = orderRepository.findById(orderId)
-                    .orElseThrow(() -> new IllegalStateException("Inserted order not found: " + orderId));
+        if (inserted.isPresent()) {
+            OrderRecord created = inserted.get();
+            orderRepository.appendStatusEvent(created.id(), null, OrderStatus.PLACED, actor.id(), actor.role(), null);
             return new CreateOrderResult(toResponse(created), true);
         }
 
-        // Concurrent duplicate raced ahead and committed first
+        // Retry or concurrent duplicate raced ahead and committed first
         OrderRecord winner = orderRepository.findByCustomerAndIdempotencyKey(actor.id(), trimmedKey)
                 .orElseThrow(() -> new IllegalStateException("Idempotent order missing after conflict"));
         return new CreateOrderResult(toResponse(winner), false);
@@ -112,16 +105,17 @@ public class OrderService {
 
     @Transactional
     public OrderResponse transitionStatus(UUID orderId, UpdateStatusRequest request, CurrentActor actor) {
-        OrderRecord order = orderRepository.findByIdForUpdate(orderId)
+        OrderWithRestaurant locked = orderRepository.findByIdWithRestaurantForUpdate(orderId)
                 .orElseThrow(() -> ApiException.notFound("ORDER_NOT_FOUND", "Order not found"));
 
+        OrderRecord order = locked.order();
         OrderStatus previous = order.status();
         OrderStatus target = request.status();
 
         stateMachine.validateTransition(order, target, actor);
 
         Instant now = Instant.now();
-        orderRepository.updateStatus(orderId, target, request.reason(), now);
+        OrderRecord updated = orderRepository.updateStatus(orderId, target, request.reason(), now);
         orderRepository.appendStatusEvent(orderId, previous, target, actor.id(), actor.role(), request.reason());
 
         // Free rider capacity on terminal transitions if a rider was assigned
@@ -132,14 +126,10 @@ public class OrderService {
         eventPublisher.publishEvent(new OrderStatusChangedEvent(orderId, previous, target, order.riderId(), now));
 
         if (target == OrderStatus.READY) {
-            RestaurantLocation restaurant = orderRepository.findRestaurantLocation(order.restaurantId())
-                    .orElseThrow(() -> new IllegalStateException("Restaurant missing for order " + orderId));
             eventPublisher.publishEvent(new OrderReadyEvent(
-                    orderId, restaurant.id(), restaurant.lat(), restaurant.lng(), now));
+                    orderId, order.restaurantId(), locked.restaurantLat(), locked.restaurantLng(), now));
         }
 
-        OrderRecord updated = orderRepository.findById(orderId)
-                .orElseThrow(() -> new IllegalStateException("Order vanished after update: " + orderId));
         return toResponse(updated);
     }
 
