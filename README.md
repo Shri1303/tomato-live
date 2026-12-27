@@ -6,9 +6,9 @@
 
 ## Live Deployment & API Docs
 
-* **Live Base URL:** `https://<your-deployed-host>` *(replace after deploying)*
-* **OpenAPI / Swagger UI:** `https://<your-deployed-host>/docs`
-* **Health Check:** `https://<your-deployed-host>/actuator/health`
+* **Live Base URL:** `http://tomato-live-shrikant.indiasouthcentral.cloudapp.azure.com:8080` *(replace after deploying)*
+* **OpenAPI / Swagger UI:** `http://tomato-live-shrikant.indiasouthcentral.cloudapp.azure.com:8080/docs`
+* **Health Check:** `http://tomato-live-shrikant.indiasouthcentral.cloudapp.azure.com:8080/actuator/health`
 * **Dispatch Surge & Batching Metrics:** `GET /api/dispatch/metrics`
 
 ---
